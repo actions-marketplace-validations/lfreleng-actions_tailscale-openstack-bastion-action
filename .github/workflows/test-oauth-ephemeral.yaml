@@ -67,17 +67,12 @@ jobs:
 
     steps:
       - name: Harden the runner
-        uses: step-security/harden-runner@05e31511f85b41b11d1cf0ef85d0992719546e2c # v2.21.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c  # v2.24.1
         with:
           egress-policy: audit
 
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
       - name: Setup Tailscale on Runner
-        uses: tailscale/github-action@780049a30b6ff5c378a9e7b389d15ece7a204888 # v4.1.3
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c  # v4.4.0
         with:
           oauth-client-id: ${{ secrets.TAILSCALE_OAUTH_CLIENT_ID }}
           oauth-secret: ${{ secrets.TAILSCALE_OAUTH_SECRET }}
@@ -95,7 +90,7 @@ jobs:
 
       - name: Setup bastion with OAuth ephemeral keys
         id: setup
-        uses: ./
+        uses: $/
         with:
           operation: setup
           openstack_auth_url: ${{ secrets.OPENSTACK_AUTH_URL }}
@@ -149,17 +144,12 @@ jobs:
 
     steps:
       - name: Harden the runner
-        uses: step-security/harden-runner@05e31511f85b41b11d1cf0ef85d0992719546e2c # v2.21.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c  # v2.24.1
         with:
           egress-policy: audit
 
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
       - name: Setup Tailscale on Runner
-        uses: tailscale/github-action@780049a30b6ff5c378a9e7b389d15ece7a204888 # v4.1.3
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c  # v4.4.0
         with:
           oauth-client-id: ${{ secrets.TAILSCALE_OAUTH_CLIENT_ID }}
           oauth-secret: ${{ secrets.TAILSCALE_OAUTH_SECRET }}
@@ -264,17 +254,12 @@ jobs:
 
     steps:
       - name: Harden the runner
-        uses: step-security/harden-runner@05e31511f85b41b11d1cf0ef85d0992719546e2c # v2.21.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c  # v2.24.1
         with:
           egress-policy: audit
 
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
       - name: Setup Tailscale on Runner
-        uses: tailscale/github-action@780049a30b6ff5c378a9e7b389d15ece7a204888 # v4.1.3
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c  # v4.4.0
         with:
           oauth-client-id: ${{ secrets.TAILSCALE_OAUTH_CLIENT_ID }}
           oauth-secret: ${{ secrets.TAILSCALE_OAUTH_SECRET }}
@@ -283,7 +268,7 @@ jobs:
           args: --ssh --accept-dns=false
 
       - name: Teardown bastion
-        uses: ./
+        uses: $/
         with:
           operation: teardown
           openstack_auth_url: ${{ secrets.OPENSTACK_AUTH_URL }}
@@ -291,7 +276,9 @@ jobs:
           openstack_username: ${{ secrets.OPENSTACK_USERNAME }}
           openstack_password: ${{ secrets.OPENSTACK_PASSWORD_B64 }}
           openstack_region: ${{ secrets.OPENSTACK_REGION }}
-          bastion_name: ${{ needs.prepare.outputs.bastion_name }}
+          # The output is empty when setup failed before naming the
+          # bastion, and the action's own fallback name is not this one.
+          bastion_name: ${{ needs.prepare.outputs.bastion_name || env.BASTION_NAME }}
           debug_mode: ${{ inputs.debug_mode || 'true' }}
 
       - name: Verify Bastion Cleanup
@@ -301,13 +288,23 @@ jobs:
           OS_USERNAME: ${{ secrets.OPENSTACK_USERNAME }}
           OPENSTACK_PASSWORD_B64: ${{ secrets.OPENSTACK_PASSWORD_B64 }}
           OS_REGION_NAME: ${{ secrets.OPENSTACK_REGION }}
-          BASTION_NAME_CHECK: ${{ needs.prepare.outputs.bastion_name }}
+          BASTION_NAME_CHECK: ${{ needs.prepare.outputs.bastion_name || env.BASTION_NAME }}
         run: |
           echo "Verifying bastion cleanup..."
 
-          # Setup OpenStack CLI
-          python -m pip install --upgrade pip
-          pip install python-openstackclient
+          if [ -z "${BASTION_NAME_CHECK}" ]; then
+            echo "❌ ERROR: No bastion name to verify"
+            exit 1
+          fi
+
+          # The teardown step above installed the hash-pinned OpenStack
+          # CLI and put it on PATH for the rest of the job; a consumer's
+          # later steps rely on the same thing, so fail loudly if it is
+          # missing rather than installing a second copy here.
+          if ! command -v openstack >/dev/null 2>&1; then
+            echo "❌ ERROR: openstack CLI not on PATH after the teardown step"
+            exit 1
+          fi
 
           # Configure OpenStack credentials
           export OS_PASSWORD
@@ -316,18 +313,23 @@ jobs:
           export OS_USER_DOMAIN_NAME="Default"
           export OS_PROJECT_DOMAIN_NAME="Default"
 
-          # Check if bastion instance still exists
-          if openstack server show "${BASTION_NAME_CHECK}" &>/dev/null; then
+          # Only an explicit not-found proves deletion; any other error
+          # (authentication, API outage) proves nothing.
+          if OUT=$(openstack server show -f value -c id -c status "${BASTION_NAME_CHECK}" 2>&1); then
             echo "❌ ERROR: Bastion instance still exists after teardown"
-            openstack server show "${BASTION_NAME_CHECK}"
+            echo "${OUT}"
             exit 1
-          else
+          elif printf '%s\n' "${OUT}" | grep -qE "No Server found|No server with a name or ID|NotFoundException"; then
             echo "✅ Bastion instance successfully deleted"
+          else
+            echo "❌ ERROR: Could not verify deletion"
+            echo "${OUT}"
+            exit 1
           fi
 
       - name: Verify Tailscale Cleanup
         env:
-          BASTION_NAME_CHECK: ${{ needs.prepare.outputs.bastion_name }}
+          BASTION_NAME_CHECK: ${{ needs.prepare.outputs.bastion_name || env.BASTION_NAME }}
         run: |
           echo "Verifying Tailscale cleanup..."
 
@@ -352,7 +354,7 @@ jobs:
 
     steps:
       - name: Harden the runner
-        uses: step-security/harden-runner@05e31511f85b41b11d1cf0ef85d0992719546e2c # v2.21.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c  # v2.24.1
         with:
           egress-policy: audit
 

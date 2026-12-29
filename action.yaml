@@ -22,7 +22,7 @@ inputs:
     description: "OpenStack username"
     required: true
   openstack_password:
-    description: "OpenStack password (will be base64 decoded if needed)"
+    description: "OpenStack password, base64 encoded. Plain-text passwords are not accepted"
     required: true
   openstack_region:
     description: "OpenStack region"
@@ -139,7 +139,7 @@ runs:
     - name: Setup Tailscale VPN (OAuth)
       # yamllint disable-line rule:line-length
       if: inputs.operation == 'setup' && steps.tailscale-state.outputs.connected != 'true' && inputs.tailscale_oauth_client_id != '' && inputs.tailscale_oauth_secret != ''
-      uses: tailscale/github-action@780049a30b6ff5c378a9e7b389d15ece7a204888 # v4.1.3
+      uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c  # v4.4.0
       with:
         oauth-client-id: ${{ inputs.tailscale_oauth_client_id }}
         oauth-secret: ${{ inputs.tailscale_oauth_secret }}
@@ -151,7 +151,7 @@ runs:
     - name: Setup Tailscale VPN (Auth Key - Legacy)
       # yamllint disable-line rule:line-length
       if: inputs.operation == 'setup' && steps.tailscale-state.outputs.connected != 'true' && (inputs.tailscale_oauth_client_id == '' || inputs.tailscale_oauth_secret == '') && inputs.tailscale_auth_key != ''
-      uses: tailscale/github-action@780049a30b6ff5c378a9e7b389d15ece7a204888 # v4.1.3
+      uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c  # v4.4.0
       with:
         authkey: ${{ inputs.tailscale_auth_key }}
         version: ${{ inputs.tailscale_version }}
@@ -190,11 +190,129 @@ runs:
         echo "✅ Tailscale status:"
         sudo tailscale status
 
-    - name: Install OpenStack CLI
+    # With UV_NO_MODIFY_PATH set, to any value, setup-uv leaves its own
+    # binary off PATH but still starts a bare "uv python find", so the
+    # caller's PATH would pick the uv that runs, ahead of every guard on
+    # the next step. A step cannot unset an inherited variable: refuse.
+    - name: Refuse an inherited UV_NO_MODIFY_PATH
+      id: no-modify-path
       if: inputs.operation == 'setup' || inputs.operation == 'teardown'
       shell: bash
       run: |
-        pip install python-openstackclient
+        if [[ -n "${UV_NO_MODIFY_PATH+set}" ]]; then
+          echo "::error title=Unsupported environment::UV_NO_MODIFY_PATH" \
+            "is set, so setup-uv would start the first 'uv' on the" \
+            "caller's PATH; unset it before this action ❌"
+          exit 1
+        fi
+
+    # setup-uv's only uv call for these inputs is "uv python find",
+    # whose result it executes. An invalid preference makes uv refuse
+    # its arguments before any lookup; setup-uv then reports the
+    # Python version as "unknown", which nothing reads.
+    - name: Install uv
+      id: setup-uv
+      if: inputs.operation == 'setup' || inputs.operation == 'teardown'
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+      with:
+        # Pin the installer too; the action SHA alone leaves uv floating.
+        version: "0.13.4"
+        working-directory: "${{ github.action_path }}"
+        # Without it setup-uv puts the caller's HOME/XDG_* bin dir on PATH
+        tool-bin-dir: "${{ runner.temp }}/tailscale-openstack-bastion-action/bin"
+        # The post-step "uv cache prune" would hit the invalid preference
+        enable-cache: false
+      env:
+        UV_NO_CONFIG: '1'
+        UV_NO_PROJECT: '1'
+        UV_PYTHON_PREFERENCE: 'lookup-disabled'
+        # Inherited, it makes setup-uv probe uv, which the line above fails
+        UV_PYTHON_ARCH: ''
+        UV_PYTHON_INSTALL_DIR: "${{ runner.temp }}/tailscale-openstack-bastion-action/python"
+
+    # A trusted interpreter: uv installs its own pinned, hash-checked
+    # build. uv runs with an empty environment plus an allow-list, so
+    # no caller variable can pick or redirect the interpreter.
+    - name: Install Python
+      id: python
+      if: inputs.operation == 'setup' || inputs.operation == 'teardown'
+      shell: bash
+      working-directory: "${{ github.action_path }}"
+      env:
+        UV: "${{ steps.setup-uv.outputs.uv-path }}"
+        INSTALL_DIR: "${{ runner.temp }}/tailscale-openstack-bastion-action/python"
+        CACHE_DIR: "${{ runner.temp }}/tailscale-openstack-bastion-action/cache"
+        PYTHON_VERSION: '3.13'
+      run: |
+        clean=(UV_NO_CONFIG=1 UV_NO_PROJECT=1
+          "UV_PYTHON_INSTALL_DIR=$INSTALL_DIR" "UV_CACHE_DIR=$CACHE_DIR")
+        for name in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy \
+            https_proxy all_proxy no_proxy SSL_CERT_FILE SSL_CERT_DIR \
+            UV_NATIVE_TLS; do
+          if [ -n "${!name+set}" ]; then clean+=("$name=${!name}"); fi
+        done
+        env -i "${clean[@]}" "$UV" python install --quiet --no-bin \
+          "$PYTHON_VERSION"
+        PYTHON=$(env -i "${clean[@]}" "$UV" python find --managed-python \
+          "$PYTHON_VERSION")
+        case "$PYTHON" in
+          "$INSTALL_DIR"/*) ;;
+          *) echo "Error: uv found Python outside its install directory ❌"
+             exit 1 ;;
+        esac
+        echo "path=$PYTHON" >> "$GITHUB_OUTPUT"
+
+    - name: Install OpenStack CLI
+      if: inputs.operation == 'setup' || inputs.operation == 'teardown'
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        UV: "${{ steps.setup-uv.outputs.uv-path }}"
+        PYTHON: "${{ steps.python.outputs.path }}"
+        CACHE_DIR: "${{ runner.temp }}/tailscale-openstack-bastion-action/cache"
+        VENV: ${{ runner.temp }}/openstack-cli
+      # The only $GITHUB_PATH write below appends a directory under the
+      # runner-provided $RUNNER_TEMP holding one wrapper script, so
+      # 'openstack' is on PATH for the steps that follow; the value is
+      # not derived from any action input or other user-controllable
+      # source.
+      run: | # zizmor: ignore[github-env]
+        set -euo pipefail
+        # The 'openstack-cli' dependency group holds the CLI; uv.lock pins
+        # it, and every distribution, by hash, for each CPython from 3.11.
+        # uv runs from this action's own directory with an empty
+        # environment plus an allow-list, ignores uv settings, and builds
+        # the environment on the trusted interpreter from the step above,
+        # so neither the caller's checkout (.python-version, uv.toml,
+        # [tool.uv]) nor its variables steer the interpreter, index or
+        # cache. uv sync re-syncs an existing environment, so a setup
+        # followed by a teardown in one job stays idempotent.
+        clean=(UV_NO_CONFIG=1 UV_NO_PROJECT=1 UV_PYTHON_DOWNLOADS=never
+          "UV_CACHE_DIR=$CACHE_DIR" "UV_PROJECT_ENVIRONMENT=$VENV")
+        for name in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy \
+            https_proxy all_proxy no_proxy SSL_CERT_FILE SSL_CERT_DIR \
+            UV_NATIVE_TLS; do
+          if [ -n "${!name+set}" ]; then clean+=("$name=${!name}"); fi
+        done
+        env -i "${clean[@]}" "$UV" sync --quiet --no-config --locked \
+          --only-group openstack-cli --no-install-project \
+          --directory "${ACTION_PATH}" --python "$PYTHON"
+        # Expose the 'openstack' entry point alone, through a directory
+        # of its own: GITHUB_PATH entries are prepended, so the venv's
+        # bin would put its python ahead of the caller's for the rest
+        # of the job. The wrapper starts the console script through the
+        # environment's interpreter in isolated mode (-I), so PYTHONPATH
+        # and other PYTHON* settings from the caller cannot load code
+        # from the workspace into the CLI holding the credentials. -I
+        # does not cover PYTHONEXECUTABLE or __PYVENV_LAUNCHER__, which
+        # move the interpreter onto another pyvenv.cfg, so unset both.
+        bin="${RUNNER_TEMP}/openstack-cli-bin"
+        mkdir -p "${bin}"
+        rm -f "${bin}/openstack"
+        printf '#!/bin/sh\nunset PYTHONEXECUTABLE __PYVENV_LAUNCHER__\nexec %q -I %q "$@"\n' \
+          "${VENV}/bin/python" "${VENV}/bin/openstack" > "${bin}/openstack"
+        chmod +x "${bin}/openstack"
+        echo "${bin}" >> "${GITHUB_PATH}"
 
     - name: Configure OpenStack credentials
       if: inputs.operation == 'setup' || inputs.operation == 'teardown'
@@ -208,11 +326,12 @@ runs:
         OS_IDENTITY_API_VERSION: "3"
         OS_USER_DOMAIN_NAME: "Default"
         OS_PROJECT_DOMAIN_NAME: "Default"
+        # Workflow context routed via env to avoid template injection
+        ACTION_PATH: ${{ github.action_path }}
       run: |
         echo "Configuring OpenStack credentials..."
-        # Decode base64 encoded password
-        PASSWORD=$(printf '%s' "${OS_PASSWORD}" | base64 -d)
-        export OS_PASSWORD="${PASSWORD}"
+        OS_PASSWORD=$("${ACTION_PATH}/scripts/decode-password.sh")
+        export OS_PASSWORD
 
         # Validate credentials
         echo "Validating OpenStack credentials..."
@@ -259,9 +378,8 @@ runs:
       run: |
         set -euo pipefail
 
-        # Decode base64 encoded password
-        PASSWORD=$(printf '%s' "${OS_PASSWORD}" | base64 -d)
-        export OS_PASSWORD="${PASSWORD}"
+        OS_PASSWORD=$("${ACTION_PATH}/scripts/decode-password.sh")
+        export OS_PASSWORD
 
         # Set bastion name
         BASTION_NAME="${BASTION_NAME:-bastion-gh-${RUN_ID}}"
@@ -293,9 +411,8 @@ runs:
       run: |
         set -euo pipefail
 
-        # Decode base64 encoded password
-        PASSWORD=$(printf '%s' "${OS_PASSWORD}" | base64 -d)
-        export OS_PASSWORD="${PASSWORD}"
+        OS_PASSWORD=$("${ACTION_PATH}/scripts/decode-password.sh")
+        export OS_PASSWORD
 
         TIMEOUT="${BASTION_WAIT_TIMEOUT}"
         ELAPSED=0
@@ -348,9 +465,8 @@ runs:
       run: |
         set -euo pipefail
 
-        # Decode base64 encoded password
-        PASSWORD=$(printf '%s' "${OS_PASSWORD}" | base64 -d)
-        export OS_PASSWORD="${PASSWORD}"
+        OS_PASSWORD=$("${ACTION_PATH}/scripts/decode-password.sh")
+        export OS_PASSWORD
 
         BASTION_NAME="${BASTION_NAME:-bastion-gh-${RUN_ID}}"
 

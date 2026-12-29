@@ -48,19 +48,41 @@ jobs:
 
     steps:
       - name: Harden the runner
-        uses: step-security/harden-runner@05e31511f85b41b11d1cf0ef85d0992719546e2c # v2.21.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c  # v2.24.1
         with:
           egress-policy: audit
 
-      - name: Checkout code
+      - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      - name: Mint auth keys
+        id: keys
+        # The legacy path under test takes static auth keys. Keys kept as
+        # secrets expire within 90 days, and once one had, this suite
+        # failed on every push. Mint short-lived ones from the OAuth
+        # client instead: to the action they are the same kind of key,
+        # and nothing is left to rotate. One per device, tagged as the
+        # OAuth suites tag theirs, so the tailnet policy that lets those
+        # reach their bastion applies here unchanged.
+        env:
+          TAILSCALE_OAUTH_CLIENT_ID: ${{ secrets.TAILSCALE_OAUTH_CLIENT_ID }}
+          TAILSCALE_OAUTH_SECRET: ${{ secrets.TAILSCALE_OAUTH_SECRET }}
+        run: |
+          runner=$(TAILSCALE_TAGS="tag:ci" ./scripts/generate-ephemeral-key.sh)
+          echo "::add-mask::${runner}"
+          bastion=$(TAILSCALE_TAGS="tag:bastion" ./scripts/generate-ephemeral-key.sh)
+          echo "::add-mask::${bastion}"
+          {
+            echo "runner=${runner}"
+            echo "bastion=${bastion}"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Setup Tailscale on Runner (Auth Key)
-        uses: tailscale/github-action@780049a30b6ff5c378a9e7b389d15ece7a204888 # v4.1.3
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c  # v4.4.0
         with:
-          authkey: ${{ secrets.TAILSCALE_AUTH_KEY }}
+          authkey: ${{ steps.keys.outputs.runner }}
           hostname: test-authkey-runner-${{ github.run_id }}
           args: --ssh --accept-dns=false
 
@@ -73,7 +95,7 @@ jobs:
 
       - name: Setup Bastion with Auth Key
         id: setup
-        uses: ./
+        uses: $/
         with:
           operation: "setup"
           openstack_auth_url: ${{ secrets.OPENSTACK_AUTH_URL }}
@@ -87,7 +109,7 @@ jobs:
           bastion_network: "odlci"
           bastion_name: ${{ env.BASTION_NAME }}
           bastion_wait_timeout: ${{ env.BASTION_WAIT_TIMEOUT }}
-          tailscale_auth_key: ${{ secrets.TAILSCALE_AUTH_KEY }}
+          tailscale_auth_key: ${{ steps.keys.outputs.bastion }}
           tailscale_tags: "tag:bastion"
           debug_mode: ${{ inputs.debug_mode || 'false' }}
 
@@ -123,7 +145,7 @@ jobs:
 
       - name: Teardown Bastion
         if: always()
-        uses: ./
+        uses: $/
         with:
           operation: "teardown"
           openstack_auth_url: ${{ secrets.OPENSTACK_AUTH_URL }}
@@ -131,7 +153,9 @@ jobs:
           openstack_username: ${{ secrets.OPENSTACK_USERNAME }}
           openstack_password: ${{ secrets.OPENSTACK_PASSWORD_B64 }}
           openstack_region: ${{ secrets.OPENSTACK_REGION }}
-          bastion_name: ${{ steps.setup.outputs.bastion_name }}
+          # The output is empty when setup failed before naming the
+          # bastion, and the action's own fallback name is not this one.
+          bastion_name: ${{ steps.setup.outputs.bastion_name || env.BASTION_NAME }}
           debug_mode: ${{ inputs.debug_mode || 'false' }}
 
       - name: Generate Summary

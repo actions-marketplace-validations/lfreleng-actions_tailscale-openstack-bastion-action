@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: 2025 The Linux Foundation
 
 <!-- prettier-ignore-start -->
 <!-- markdownlint-disable-next-line MD013 -->
-[![Linux Foundation](https://img.shields.io/badge/Linux-Foundation-blue)](https://linuxfoundation.org/) [![Source Code](https://img.shields.io/badge/GitHub-100000?logo=github&logoColor=white&color=blue)](https://github.com/lfreleng-actions/tailscale-openstack-bastion-action) [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0) [![pre-commit.ci status badge]][pre-commit.ci results page] [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/lfreleng-actions/tailscale-openstack-bastion-action/badge)](https://scorecard.dev/viewer/?uri=github.com/lfreleng-actions/tailscale-openstack-bastion-action)
+[![Linux Foundation](https://img.shields.io/badge/Linux-Foundation-blue)](https://linuxfoundation.org/) [![Source Code](https://img.shields.io/badge/GitHub-100000?logo=github&logoColor=white&color=blue)](https://github.com/lfreleng-actions/tailscale-openstack-bastion-action) [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0) [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/lfreleng-actions/tailscale-openstack-bastion-action/badge)](https://scorecard.dev/viewer/?uri=github.com/lfreleng-actions/tailscale-openstack-bastion-action)
 <!-- prettier-ignore-end -->
 
 A GitHub Action to setup and teardown OpenStack bastion hosts with Tailscale VPN for secure remote access. This action creates ephemeral bastion hosts that connect to your Tailscale network, enabling secure SSH access to OpenStack instances from GitHub Actions runners.
@@ -106,6 +106,27 @@ See [ARCHITECTURE.md](docs/ARCHITECTURE.md) for detailed architecture documentat
 - Tailscale account with configured ACLs
 - GitHub repository secrets configured (see Configuration section)
 
+For `setup` and `teardown` the action installs
+[uv](https://github.com/astral-sh/uv), a uv-managed CPython 3.13 and,
+on that interpreter, the OpenStack CLI from PyPI, every distribution
+pinned by hash in `uv.lock` through the `openstack-cli` dependency
+group, into a virtual environment under the runner's temporary
+directory. No variable or file from the calling job other than `PATH`
+chooses the interpreter. It puts the `openstack` command alone on
+`PATH`, where it stays for the rest of the job, and leaves the runner's
+own `python` untouched. A runner with blocked egress needs these hosts
+allowed: `raw.githubusercontent.com` (setup-uv's version manifest),
+`releases.astral.sh` (the uv archive and CPython build, falling back to
+`github.com` and `release-assets.githubusercontent.com`), `pypi.org`
+and `files.pythonhosted.org`.
+
+The action trusts the caller's `PATH`. The runner finds `bash` on it
+for every step and setup-uv runs `tar` and `ldd` from it, so a calling
+job that has put a directory from its checkout on `PATH` already runs
+its own code, whatever this action does. The action fails when the
+caller sets `UV_NO_MODIFY_PATH`, to any value: setup-uv would then
+start the first `uv` on that `PATH` rather than the one it installed.
+
 ## Usage
 
 ### Basic Setup and Teardown
@@ -124,7 +145,7 @@ jobs:
                   openstack_auth_url: ${{ secrets.OPENSTACK_AUTH_URL }}
                   openstack_project_id: ${{ secrets.OPENSTACK_PROJECT_ID }}
                   openstack_username: ${{ secrets.OPENSTACK_USERNAME }}
-                  openstack_password: ${{ secrets.OPENSTACK_PASSWORD }}
+                  openstack_password: ${{ secrets.OPENSTACK_PASSWORD_B64 }}
                   tailscale_oauth_client_id: ${{ secrets.TAILSCALE_OAUTH_CLIENT_ID }}
                   tailscale_oauth_secret: ${{ secrets.TAILSCALE_OAUTH_SECRET }}
 
@@ -144,7 +165,7 @@ jobs:
                   openstack_auth_url: ${{ secrets.OPENSTACK_AUTH_URL }}
                   openstack_project_id: ${{ secrets.OPENSTACK_PROJECT_ID }}
                   openstack_username: ${{ secrets.OPENSTACK_USERNAME }}
-                  openstack_password: ${{ secrets.OPENSTACK_PASSWORD }}
+                  openstack_password: ${{ secrets.OPENSTACK_PASSWORD_B64 }}
 ```
 
 ### With Custom Configuration
@@ -167,13 +188,13 @@ jobs:
 
 ### Required Inputs
 
-| Input                  | Description                                  |
-| ---------------------- | -------------------------------------------- |
-| `operation`            | Operation to perform: `setup` or `teardown`  |
-| `openstack_auth_url`   | OpenStack authentication URL                 |
-| `openstack_project_id` | OpenStack project/tenant ID                  |
-| `openstack_username`   | OpenStack username                           |
-| `openstack_password`   | OpenStack password (base64 encoded or plain) |
+| Input                  | Description                                 |
+| ---------------------- | ------------------------------------------- |
+| `operation`            | Operation to perform: `setup` or `teardown` |
+| `openstack_auth_url`   | OpenStack authentication URL                |
+| `openstack_project_id` | OpenStack project/tenant ID                 |
+| `openstack_username`   | OpenStack username                          |
+| `openstack_password`   | OpenStack password, base64 encoded          |
 
 ### Tailscale Authentication (for setup operation)
 
@@ -279,7 +300,9 @@ Configure these secrets in your GitHub repository:
 - `OPENSTACK_AUTH_URL`: OpenStack authentication endpoint
 - `OPENSTACK_PROJECT_ID`: OpenStack project/tenant ID
 - `OPENSTACK_USERNAME`: OpenStack username
-- `OPENSTACK_PASSWORD` or `OPENSTACK_PASSWORD_B64`: OpenStack password (plain or base64 encoded)
+- `OPENSTACK_PASSWORD_B64`: OpenStack password, base64 encoded. The action
+  always decodes this value and does not accept a plain-text password;
+  encode it with `printf '%s' 'your-password' | base64`
 
 #### Tailscale Secrets (choose one method)
 
@@ -376,7 +399,8 @@ This action includes comprehensive test workflows to validate functionality:
 
 1. **test-bastion-setup.yaml** - Complete lifecycle test
 
-    - Tests bastion setup with OAuth authentication
+    - Tests bastion setup with OAuth authentication for the runner and
+      a static auth key for the bastion
     - Validates connectivity and SSH access
     - Tests network connectivity from bastion
     - Verifies proper teardown and cleanup
@@ -387,6 +411,9 @@ This action includes comprehensive test workflows to validate functionality:
     - Tests bastion setup with legacy auth keys
     - Validates backward compatibility
     - Run manually via workflow_dispatch
+
+    Neither suite stores an auth key: each mints short-lived ones from
+    the OAuth client on every run, so there is no key secret to rotate.
 
 3. **test-error-handling.yaml** - Error scenario tests
     - Tests timeout behavior and auto-cleanup
@@ -427,6 +454,3 @@ The test suite validates:
 ## Support
 
 For issues, questions, or contributions, please open an issue in the repository.
-
-[pre-commit.ci results page]: https://results.pre-commit.ci/latest/github/lfreleng-actions/tailscale-openstack-bastion-action/main
-[pre-commit.ci status badge]: https://results.pre-commit.ci/badge/github/lfreleng-actions/tailscale-openstack-bastion-action/main.svg

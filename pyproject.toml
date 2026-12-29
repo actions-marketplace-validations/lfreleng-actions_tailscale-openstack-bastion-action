@@ -23,6 +23,8 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
 ]
 
 [project.optional-dependencies]
@@ -32,6 +34,26 @@ test = [
     "pytest-mock>=3.11.1",
     "PyYAML>=6.0",
 ]
+
+[dependency-groups]
+# The OpenStack CLI the action installs on the runner for setup and
+# teardown; installed on its own, locked and hash-checked through
+# uv.lock, which Dependabot's uv ecosystem keeps current.
+openstack-cli = ["python-openstackclient"]
+
+# The tests read the action's YAML and scripts from the checkout and
+# import nothing from this project, so uv never builds or installs it:
+# 'uv sync --locked --extra test' installs the test extra alone, with
+# no unlocked fetch of the build backend.
+[tool.uv]
+package = false
+
+# A workspace root of its own, with no members, so uv stops looking
+# upward from here. Without it, an action vendored inside a caller's
+# uv workspace that lists its directory as a member would sync against
+# the caller's lockfile rather than this uv.lock.
+[tool.uv.workspace]
+members = []
 
 [tool.pytest.ini_options]
 minversion = "9.0.3"
@@ -45,35 +67,10 @@ python_functions = ["test_*"]
 # consists of shell scripts and YAML configurations.
 # Tests validate action configurations, workflows, and script syntax.
 
-[tool.pyright]
+[tool.basedpyright]
 pythonVersion = "3.11"
-include = ["scripts", "tests"]
-exclude = [
-    "build/",
-    "dist/",
-    "docs/",
-    ".venv/",
-    ".mypy_cache/",
-    ".pytest_cache/",
-    ".ruff_cache/",
-    "htmlcov/",
-]
+pythonPlatform = "All"
 typeCheckingMode = "strict"
-reportMissingImports = "none"
-reportMissingTypeStubs = "none"
-reportUnknownParameterType = "none"
-reportUnknownArgumentType = "none"
-reportUnknownLambdaType = "none"
-reportUnknownVariableType = "none"
-reportUnknownMemberType = "none"
-reportPrivateUsage = "none"
-reportUnusedFunction = "none"
-reportUnusedVariable = "none"
-reportUnusedImport = "none"
-reportUnusedCallResult = "none"
-reportConstantRedefinition = "none"
-reportUnusedClass = "none"
-reportUntypedClassDecorator = "none"
-reportUnnecessaryIsInstance = "none"
-reportPossiblyUnboundVariable = "warning"
-reportMissingParameterType = "warning"
+# The directories the pre-commit hook passes, so that a bare run and
+# the editor check the same code.
+include = ["scripts", "tests"]
